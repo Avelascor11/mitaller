@@ -72,6 +72,16 @@ export class SupplierController {
     });
   }
 
+  @Post('purchase-orders/:id/budget')
+  planPurchaseBudget(@Param('id') id: string, @Body() body: { budgetCents: number }) {
+    return this.supplierOrders.planNormalPurchaseBudget(id, body?.budgetCents);
+  }
+
+  @Post('purchase-orders/:id/partial')
+  preparePartialPurchase(@Param('id') id: string, @Body() body: { quantities: Record<string, number> }) {
+    return this.supplierOrders.preparePartialNormalOrder(id, body?.quantities);
+  }
+
   @Post('purchase-orders/:id/submit')
   submitPurchaseOrder(@Param('id') id: string) {
     return this.supplierOrders.submitPurchaseOrder(id);

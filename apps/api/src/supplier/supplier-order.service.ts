@@ -433,6 +433,117 @@ export class SupplierOrderService {
     return { status: 'created', order: this.withOrderNote(created), lines: created.lines };
   }
 
+  async planNormalPurchaseBudget(id: string, budgetCents: number) {
+    if (!Number.isSafeInteger(budgetCents) || budgetCents <= 0) {
+      throw new BadRequestException('Introduce un presupuesto positivo en euros');
+    }
+    const draft = await this.prisma.supplierPurchaseOrder.findUnique({ where: { id }, include: { lines: true } });
+    const request = draft?.rawRequestJson as unknown as SupplierPurchaseOrderPayload | null;
+    if (!draft || draft.status !== 'DRAFT' || request?.purchaseMode !== 'NORMAL') {
+      throw new BadRequestException('Vuelve a abrir Comprar normal para calcular el presupuesto');
+    }
+
+    const { vatRate, shippingCost } = this.withOrderNote(draft).costSummary;
+    const shipping = Math.round((shippingCost ?? 0) * 100);
+    // Largest merchandise subtotal that fits after shipping and invoice-level VAT rounding.
+    let lower = 0;
+    let upper = Math.max(0, budgetCents - shipping);
+    while (lower < upper) {
+      const mid = lower + Math.ceil((upper - lower) / 2);
+      const base = (mid + shipping) / 100;
+      const total = Math.round(this.money(base + this.money(base * vatRate)) * 100);
+      if (total <= budgetCents) lower = mid;
+      else upper = mid - 1;
+    }
+    let remainingNet = lower;
+    const quantities: Record<string, number> = Object.fromEntries(draft.lines.map(line => [line.id, 0]));
+    const lines = new Map(draft.lines.map(line => [line.stockItemId, line]));
+    const stock = new Map<string, number>();
+    const requests = new Map<string, Array<{ lineId: string; quantity: number; unitCents: number; limit: number }>>();
+    const matrix = await this.purchases.getPurchaseMatrix();
+    for (const group of matrix.groups) {
+      for (const entry of group.sizes) {
+        const line = entry.stockItemId && lines.get(entry.stockItemId);
+        if (!line || line.purchasePrice == null || this.unresolvedFalkRossLines([line]).length) continue;
+        const unitCents = Math.round(Number(line.purchasePrice) * 100);
+        if (unitCents <= 0) continue;
+        stock.set(line.id, Math.max(0, entry.currentInternalStock));
+        const limit = this.orderableQuantity(line.quantity, entry.supplierAvailableQuantity);
+        for (const demand of entry.demandOrders) {
+          const needs = requests.get(demand.orderId) ?? [];
+          needs.push({ lineId: line.id, quantity: demand.quantity, unitCents, limit });
+          requests.set(demand.orderId, needs);
+        }
+      }
+    }
+    const orders = await this.prisma.order.findMany({
+      where: { id: { in: [...requests.keys()] } },
+      orderBy: [{ priorityLevel: 'asc' }, { internalDeadlineAt: 'asc' }, { orderedAt: 'asc' }, { id: 'asc' }],
+      select: { id: true, orderNumber: true }
+    });
+    const allocations: Array<{ orderNumber: string; quantity: number }> = [];
+    for (const order of orders) {
+      let bought = 0;
+      for (const need of requests.get(order.id) ?? []) {
+        const available = stock.get(need.lineId) ?? 0;
+        const covered = Math.min(available, need.quantity);
+        stock.set(need.lineId, available - covered);
+        const units = Math.min(need.quantity - covered, need.limit - quantities[need.lineId],
+          Math.floor(remainingNet / need.unitCents));
+        quantities[need.lineId] += units;
+        remainingNet -= units * need.unitCents;
+        bought += units;
+      }
+      if (bought > 0) allocations.push({ orderNumber: order.orderNumber, quantity: bought });
+    }
+    const selected = draft.lines.filter(line => quantities[line.id] > 0)
+      .map(line => ({ ...line, quantity: quantities[line.id] }));
+    const total = selected.length ? this.withOrderNote({ ...draft, lines: selected }).costSummary.total : 0;
+    return { quantities, total, allocations };
+  }
+
+  async preparePartialNormalOrder(id: string, quantities: Record<string, number>) {
+    if (!quantities || typeof quantities !== 'object' || Array.isArray(quantities)) {
+      throw new BadRequestException('Faltan las cantidades seleccionadas');
+    }
+    return this.prisma.$transaction(async (tx) => {
+      const draft = await tx.supplierPurchaseOrder.findUnique({ where: { id }, include: { lines: true } });
+      const request = draft?.rawRequestJson as unknown as SupplierPurchaseOrderPayload | null;
+      if (!draft || draft.status !== 'DRAFT' || request?.purchaseMode !== 'NORMAL') {
+        throw new BadRequestException('El borrador normal ha cambiado. Vuelve a abrir Comprar normal.');
+      }
+      if (Object.keys(quantities).length !== draft.lines.length || draft.lines.some(line =>
+        !Object.prototype.hasOwnProperty.call(quantities, line.id) || !Number.isSafeInteger(quantities[line.id]) ||
+        quantities[line.id] < 0 || quantities[line.id] > line.quantity
+      )) throw new BadRequestException('Revisa las cantidades de cada prenda');
+      const lines = draft.lines.filter(line => quantities[line.id] > 0).map(line => ({
+        stockItemId: line.stockItemId, supplierSku: line.supplierSku, name: line.name,
+        color: line.color, size: line.size, quantity: quantities[line.id], purchasePrice: line.purchasePrice,
+        supplierAvailableQuantity: line.supplierAvailableQuantity, supplierStockSpain24h: line.supplierStockSpain24h,
+        supplierStockCentral3To5Days: line.supplierStockCentral3To5Days,
+        supplierStockSupplier5To20Days: line.supplierStockSupplier5To20Days,
+        rawDataJson: line.rawDataJson ?? Prisma.DbNull
+      }));
+      if (!lines.length) throw new BadRequestException('Selecciona al menos una unidad');
+      if (draft.lines.every(line => quantities[line.id] === line.quantity)) {
+        return { status: 'draft', order: this.withOrderNote(draft) };
+      }
+      // A new ID prevents a client still reviewing the full draft from confirming the edited order.
+      const removed = await tx.supplierPurchaseOrder.deleteMany({ where: { id, status: 'DRAFT' } });
+      if (removed.count !== 1) throw new BadRequestException('El borrador ya ha cambiado');
+      const orderDate = new Date();
+      const orderNumber = this.extraOrderNumber(orderDate).replace('FRX-', 'FRP-');
+      const payload = { ...request, orderNumber, requestedAt: orderDate.toISOString(),
+        lines: this.payloadFromOrder({ ...draft, lines }).lines };
+      const partial = await tx.supplierPurchaseOrder.create({
+        data: { supplier: draft.supplier, mode: draft.mode, status: 'DRAFT', orderNumber, orderDate,
+          rawRequestJson: payload as unknown as Prisma.InputJsonValue, lines: { create: lines } },
+        include: { lines: true }
+      });
+      return { status: 'draft', order: this.withOrderNote(partial) };
+    });
+  }
+
   async submitPurchaseOrder(id: string) {
     const order = await this.prisma.supplierPurchaseOrder.findUnique({
       where: { id },
