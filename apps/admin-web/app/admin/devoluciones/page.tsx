@@ -183,7 +183,7 @@ export default function AdminDevolucionesPage() {
     if (storedTheme) setDark(storedTheme === 'dark');
     const stored = localStorage.getItem('token') || localStorage.getItem('mitaller_token');
     if (stored) { setToken(stored); loadAll(stored, 'list'); }
-    else { window.location.href = '/login'; }
+    else logout();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
