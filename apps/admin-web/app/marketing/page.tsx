@@ -60,7 +60,13 @@ const blankContent = (): Content => ({ name: '', subject: '', preheader: '', blo
 async function api<T = any>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const token = typeof window === 'undefined' ? '' : localStorage.getItem('token') ?? '';
   const res = await fetch(`${API}/marketing${path}`, { method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: body === undefined ? undefined : JSON.stringify(body) });
-  if (res.status === 401) { window.location.href = '/login'; throw new Error('Sesión caducada'); }
+  if (res.status === 401) {
+    // Drop the cookie too, or the middleware sends /login back to the admin.
+    localStorage.removeItem('token');
+    document.cookie = 'admin-token=; path=/; max-age=0';
+    window.location.href = '/login';
+    throw new Error('Sesión caducada');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(Array.isArray(data.message) ? data.message.join(', ') : data.message ?? `Error ${res.status}`);
   return data as T;
