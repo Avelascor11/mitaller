@@ -47,6 +47,21 @@ function buildService(options: {
 }
 
 describe('SupplierOrderService', () => {
+  it('resuelve la boxy por modelo, color y talla aunque conserve el SKU interno anterior', async () => {
+    const group = { garmentType: 'CAMISETA_BOXY', color: 'BLANCA', sizes: [
+      { size: 'XXL', stockItemId: 'boxy', supplierSku: 'BOXY-WHT-XXL', subproductName: 'Camiseta BOXY' }
+    ] };
+    const base = { color: 'White', size: '2XL', purchasePrice: null, productName: 'Ultra Heavy Cotton Box Tee' };
+    const { service } = buildService({ matrix: { groups: [group] }, supplierArticles: [
+      { ...base, styleCode: '032.42', supplierSku: 'normal' },
+      { ...base, styleCode: '108.39', size: 'XL', supplierSku: 'other-size' },
+      { ...base, styleCode: '108.39', supplierSku: 'boxy-2xl' }
+    ] });
+    const catalog = await service.getExtraPurchaseCatalog();
+    expect(catalog.groups).toMatchObject([{ garmentType: 'CAMISETA', modelCode: 'BY163',
+      items: [{ supplierSku: 'boxy-2xl', unitPrice: 7.51, size: 'XXL' }] }]);
+  });
+
   it('separa la compra normal de la compra con stock de seguridad', async () => {
     const matrix = {
       groups: [{

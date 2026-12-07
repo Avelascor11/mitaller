@@ -197,9 +197,7 @@ export class PurchaseService {
     const unmapped = new Map<string, UnmappedProduct>();
 
     for (const item of this.filterByMinimumOrderNumber(orderItems)) {
-      const titleKey = `name:${this.normalizeText(item.title)}`;
-      const skuKey = this.isReliableSku(item.sku) ? `sku:${item.sku}` : '';
-      if (mappingIndex.has(titleKey) || (skuKey && mappingIndex.has(skuKey))) continue;
+      if (this.findMappedSubproduct(item, mappingIndex)) continue;
 
       const key = this.isReliableSku(item.sku) ? `sku:${item.sku}` : `name:${this.normalizeText(item.title)}`;
       const current = unmapped.get(key) ?? {
@@ -712,6 +710,17 @@ export class PurchaseService {
     return index;
   }
 
+  private findMappedSubproduct(item: { title: string; sku: string; variantTitle?: string | null }, mappingIndex?: Map<string, string>) {
+    const exactName = mappingIndex?.get(`name:${this.normalizeText(item.title)}`);
+    if (exactName) return exactName;
+    // Shopify separa la variante del título; los mapeos importados la incluyen.
+    // La coincidencia sigue siendo exacta para no mezclar diseños ni colores.
+    const variantName = item.variantTitle?.trim()
+      ? mappingIndex?.get(`name:${this.normalizeText(`${item.title} - ${item.variantTitle.trim()}`)}`)
+      : undefined;
+    return variantName ?? (this.isReliableSku(item.sku) ? mappingIndex?.get(`sku:${item.sku}`) : undefined);
+  }
+
   // Swimsuits ship "por dorsal": title like `Bañador "14"`. Each dorsal = a color.
   private readonly banadorDorsalColor: Record<string, string> = {
     '14': 'VERDE', '55': 'AZUL', '1': 'NAVY', '16': 'ROJO', '4': 'NARANJA'
@@ -738,13 +747,18 @@ export class PurchaseService {
     const banador = this.mapBanadorByDorsal(item);
     if (banador) return banador;
 
-    const mappedSubproduct = mappingIndex?.get(`name:${this.normalizeText(item.title)}`) ?? (this.isReliableSku(item.sku) ? mappingIndex?.get(`sku:${item.sku}`) : undefined);
+    const mappedSubproduct = this.findMappedSubproduct(item, mappingIndex);
     if (mappedSubproduct) {
       const mapped = this.mapSubproductName(mappedSubproduct);
       if (mapped) {
         // Mapping defines kind+color; size must come from the actual order item variant
         const actualSize = this.normalizeSize(`${item.size ?? ''} ${item.variantTitle ?? ''}`) ?? mapped.size;
-        const actualKind = this.inferGarmentKind(`${item.productType ?? ''} ${item.title} ${item.variantTitle ?? ''}`) ?? mapped.kind;
+        const inferredKind = this.inferGarmentKind(`${item.productType ?? ''} ${item.title} ${item.variantTitle ?? ''}`);
+        // Un tipo genérico «Camiseta» no debe borrar el corte BOXY de la base.
+        // Los cambios de familia (p. ej. sudadera) siguen prevaleciendo.
+        const actualKind = inferredKind === 'CAMISETA' && mapped.kind === 'CAMISETA_BOXY'
+          ? mapped.kind
+          : inferredKind ?? mapped.kind;
         return {
           ...mapped,
           kind: actualKind,

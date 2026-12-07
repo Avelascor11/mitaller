@@ -9,12 +9,14 @@ import { SupplierAdapter, SupplierPurchaseOrderPayload } from './supplier.adapte
 
 const OPEN_SUPPLIER_ORDER_STATUSES = ['SUBMITTED'];
 const FALKROSS_PRICE_NOTE = [
+  'Camiseta BOXY 108.39 / BY163 -> 7.51 EUR',
   'Camiseta 032.42 -> 2.70 EUR',
   'Camiseta Gildan 180.09 -> 2.84 EUR',
   'Sudadera 208.42 / WG002 -> 10.75 EUR'
 ].join(' | ');
 
 const FALKROSS_STYLE_PRICES: Record<string, string> = {
+  '10839': '7.51',
   '03242': '2.70',
   '18009': '2.84',
   '20842': '10.75',
@@ -122,7 +124,7 @@ export class SupplierOrderService {
     const stockBySku = new Map(supplierStocks.map((stock) => [stock.supplierSku, stock]));
 
     const lines = matrix.groups
-      .filter((group) => ['CAMISETA', 'SUDADERA'].includes(group.garmentType))
+      .filter((group) => ['CAMISETA', 'CAMISETA_BOXY', 'SUDADERA'].includes(group.garmentType))
       .flatMap((group) => group.sizes.map((entry) => ({ group, entry })))
       .filter(({ entry }) => entry.stockItemId && entry.supplierSku && entry.recommendedPurchaseQuantity > 0)
       .map(({ group, entry }) => {
@@ -244,7 +246,7 @@ export class SupplierOrderService {
     }
     const { matrix, supplierArticles, supplierStocks, articleBySku, stockBySku } = context;
     const groups = matrix.groups
-      .filter((group) => ['CAMISETA', 'SUDADERA'].includes(group.garmentType))
+      .filter((group) => ['CAMISETA', 'CAMISETA_BOXY', 'SUDADERA'].includes(group.garmentType))
       .map((group) => {
         const items = group.sizes.flatMap((entry) => {
           if (!entry.stockItemId || !entry.supplierSku) return [];
@@ -275,7 +277,7 @@ export class SupplierOrderService {
         const expectedStyles = this.expectedFalkRossStyles(group.garmentType, group.color);
         return {
           id: `${group.garmentType}-${this.falkRossStyleKey(expectedStyles[0])}-${this.normalizedColor(group.color)}`,
-          garmentType: group.garmentType,
+          garmentType: group.garmentType === 'CAMISETA_BOXY' ? 'CAMISETA' : group.garmentType,
           modelCode: expectedStyles[0],
           modelName: this.falkRossModelName(group.garmentType, group.color),
           color: group.color,
@@ -311,7 +313,7 @@ export class SupplierOrderService {
     const { matrix, supplierArticles, supplierStocks, articleBySku, stockBySku } = await this.extraPurchaseContext();
     const entriesByStockItemId = new Map(
       matrix.groups
-        .filter((group) => ['CAMISETA', 'SUDADERA'].includes(group.garmentType))
+        .filter((group) => ['CAMISETA', 'CAMISETA_BOXY', 'SUDADERA'].includes(group.garmentType))
         .flatMap((group) => group.sizes
           .filter((entry) => entry.stockItemId)
           .map((entry) => [entry.stockItemId!, { group, entry }] as const))
@@ -772,6 +774,7 @@ export class SupplierOrderService {
   }
 
   private falkRossLineName(garmentType: string, color: string, size: string, fallback: string) {
+    if (garmentType === 'CAMISETA_BOXY') return `Camiseta BOXY ${color} - ${size}`;
     const colorLabel = this.falkRossColorLabel(color);
     if (!colorLabel) return fallback;
     return `${garmentType === 'SUDADERA' ? 'Sudadera' : 'Camiseta'} ${colorLabel} - ${size}`;
@@ -794,6 +797,7 @@ export class SupplierOrderService {
   }
 
   private expectedFalkRossStyles(garmentType: string, color: string) {
+    if (garmentType === 'CAMISETA_BOXY') return ['BY163', '108.39'];
     if (garmentType === 'SUDADERA') return ['WG002', '208.42', '20842'];
     if (['MARRON', 'ROSA', 'TANGERINE'].includes(this.normalizedColor(color))) return ['5000', '180.09', '18009'];
     return ['TG002', '032.42', '03242'];
@@ -801,6 +805,7 @@ export class SupplierOrderService {
 
   private falkRossStyleKey(value: string) {
     const normalized = this.normalizedToken(value).replace(/\s/g, '');
+    if (normalized.includes('10839') || normalized.includes('by163')) return '10839';
     if (normalized.includes('03242') || normalized.includes('tg002')) return '03242';
     if (normalized.includes('20842') || normalized.includes('wg002')) return '20842';
     if (normalized.includes('23742') || normalized.includes('wg005')) return '23742';
@@ -827,6 +832,7 @@ export class SupplierOrderService {
   }
 
   private falkRossModelName(garmentType: string, color: string) {
+    if (garmentType === 'CAMISETA_BOXY') return 'Camiseta BOXY 108.39 / BY163';
     if (garmentType === 'SUDADERA') return 'Sudadera 208.42 / WG002';
     if (['MARRON', 'ROSA', 'TANGERINE'].includes(this.normalizedColor(color))) return 'Camiseta Gildan 180.09 / 5000';
     return 'Camiseta B&C 032.42 / TG002';
