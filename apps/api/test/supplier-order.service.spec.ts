@@ -47,6 +47,25 @@ function buildService(options: {
 }
 
 describe('SupplierOrderService', () => {
+  it('asigna la mitad global a los pedidos más antiguos después de descontar el stock', async () => {
+    const { service, prisma } = buildService({ matrix: { groups: [{ sizes: [
+      { stockItemId: 'nueva', currentInternalStock: 0, demandOrders: [{ orderId: 'b', quantity: 2 }] },
+      { stockItemId: 'antigua', currentInternalStock: 1, demandOrders: [{ orderId: 'a', quantity: 4 }] }
+    ] }] } });
+    prisma.supplierPurchaseOrder.findUnique.mockResolvedValue({
+      status: 'DRAFT', rawRequestJson: { purchaseMode: 'NORMAL' },
+      lines: [['nueva', 2], ['antigua', 3]].map(([id, quantity]) => ({
+        id, stockItemId: id, quantity, purchasePrice: 3, rawDataJson: { resolvedStyleCode: 'BY163' }
+      }))
+    });
+    const findMany = vi.fn().mockResolvedValue([{ id: 'a', orderNumber: '100' }, { id: 'b', orderNumber: '101' }]);
+    Object.assign(prisma, { order: { findMany } });
+    const plan = await service.planHalfPurchase('draft');
+    expect(plan.quantities).toEqual({ nueva: 0, antigua: 3 });
+    expect(plan.allocations).toEqual([{ orderNumber: '100', quantity: 3 }]);
+    expect(findMany.mock.calls[0][0].orderBy).toEqual([{ orderedAt: 'asc' }, { id: 'asc' }]);
+  });
+
   it('resuelve la boxy por modelo, color y talla aunque conserve el SKU interno anterior', async () => {
     const group = { garmentType: 'CAMISETA_BOXY', color: 'BLANCA', sizes: [
       { size: 'XXL', stockItemId: 'boxy', supplierSku: 'BOXY-WHT-XXL', subproductName: 'Camiseta BOXY' }

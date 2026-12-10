@@ -439,13 +439,14 @@ export class SupplierOrderService {
     if (!Number.isSafeInteger(budgetCents) || budgetCents <= 0) {
       throw new BadRequestException('Introduce un presupuesto positivo en euros');
     }
-    const draft = await this.prisma.supplierPurchaseOrder.findUnique({ where: { id }, include: { lines: true } });
-    const request = draft?.rawRequestJson as unknown as SupplierPurchaseOrderPayload | null;
-    if (!draft || draft.status !== 'DRAFT' || request?.purchaseMode !== 'NORMAL') {
-      throw new BadRequestException('Vuelve a abrir Comprar normal para calcular el presupuesto');
-    }
+    return this.planNormalPurchase(id, budgetCents);
+  }
 
-    const { vatRate, shippingCost } = this.withOrderNote(draft).costSummary;
+  planHalfPurchase(id: string) {
+    return this.planNormalPurchase(id, null);
+  }
+
+  private merchandiseBudget(budgetCents: number, vatRate: number, shippingCost: number | null) {
     const shipping = Math.round((shippingCost ?? 0) * 100);
     // Largest merchandise subtotal that fits after shipping and invoice-level VAT rounding.
     let lower = 0;
@@ -457,7 +458,20 @@ export class SupplierOrderService {
       if (total <= budgetCents) lower = mid;
       else upper = mid - 1;
     }
-    let remainingNet = lower;
+    return lower;
+  }
+
+  private async planNormalPurchase(id: string, budgetCents: number | null) {
+    const draft = await this.prisma.supplierPurchaseOrder.findUnique({ where: { id }, include: { lines: true } });
+    const request = draft?.rawRequestJson as unknown as SupplierPurchaseOrderPayload | null;
+    if (!draft || draft.status !== 'DRAFT' || request?.purchaseMode !== 'NORMAL') {
+      throw new BadRequestException('Vuelve a abrir Comprar normal para calcular la propuesta');
+    }
+
+    const { vatRate, shippingCost } = this.withOrderNote(draft).costSummary;
+    const half = budgetCents === null;
+    let remainingUnits = half ? Math.ceil(draft.lines.reduce((sum, line) => sum + line.quantity, 0) / 2) : Infinity;
+    let remainingNet = budgetCents === null ? Infinity : this.merchandiseBudget(budgetCents, vatRate, shippingCost);
     const quantities: Record<string, number> = Object.fromEntries(draft.lines.map(line => [line.id, 0]));
     const lines = new Map(draft.lines.map(line => [line.stockItemId, line]));
     const stock = new Map<string, number>();
@@ -480,7 +494,7 @@ export class SupplierOrderService {
     }
     const orders = await this.prisma.order.findMany({
       where: { id: { in: [...requests.keys()] } },
-      orderBy: [{ priorityLevel: 'asc' }, { internalDeadlineAt: 'asc' }, { orderedAt: 'asc' }, { id: 'asc' }],
+      orderBy: half ? [{ orderedAt: 'asc' }, { id: 'asc' }] : [{ priorityLevel: 'asc' }, { internalDeadlineAt: 'asc' }, { orderedAt: 'asc' }, { id: 'asc' }],
       select: { id: true, orderNumber: true }
     });
     const allocations: Array<{ orderNumber: string; quantity: number }> = [];
@@ -490,9 +504,10 @@ export class SupplierOrderService {
         const available = stock.get(need.lineId) ?? 0;
         const covered = Math.min(available, need.quantity);
         stock.set(need.lineId, available - covered);
-        const units = Math.min(need.quantity - covered, need.limit - quantities[need.lineId],
+        const units = Math.min(remainingUnits, need.quantity - covered, need.limit - quantities[need.lineId],
           Math.floor(remainingNet / need.unitCents));
         quantities[need.lineId] += units;
+        remainingUnits -= units;
         remainingNet -= units * need.unitCents;
         bought += units;
       }

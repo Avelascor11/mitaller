@@ -5247,9 +5247,16 @@ struct SupplierPurchaseOrderCard: View {
         }
         .glassPanel(padding: 16, accent: AppTheme.blue)
         .sheet(item: $orderPendingSubmit) { order in
-            SupplierPurchaseReviewSheet(order: order) {
-                orderPendingSubmit = nil
-                Task { await store.submitSupplierPurchaseOrder(order) }
+            if order.purchaseMode == SupplierPurchaseMode.normal.rawValue && order.status == "DRAFT" {
+                NormalPurchaseQuantitySheet(order: order) { reviewed in
+                    orderPendingSubmit = nil
+                    Task { await store.submitSupplierPurchaseOrder(reviewed) }
+                }
+            } else {
+                SupplierPurchaseReviewSheet(order: order) {
+                    orderPendingSubmit = nil
+                    Task { await store.submitSupplierPurchaseOrder(order) }
+                }
             }
         }
     }
@@ -5257,6 +5264,199 @@ struct SupplierPurchaseOrderCard: View {
     private func createPurchase(_ mode: SupplierPurchaseMode) {
         Task {
             orderPendingSubmit = await store.generateSupplierPurchaseOrder(mode: mode)
+        }
+    }
+}
+
+struct NormalPurchaseQuantitySheet: View {
+    @Environment(WorkshopStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let order: SupplierPurchaseOrder
+    let onConfirm: (SupplierPurchaseOrder) -> Void
+    @State private var quantities: [String: Int]
+    @State private var reviewed: SupplierPurchaseOrder?
+    @State private var preparing = false
+    @State private var errorText: String?
+
+    @State private var usesBudget = false
+    @State private var budgetText = ""
+    @State private var budgetPlan: SupplierPurchaseBudget?
+
+    private var budgetCents: Int? {
+        let text = budgetText.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        guard text.range(of: #"^[0-9]{1,9}(\.[0-9]{1,2})?$"#, options: .regularExpression) != nil,
+              let amount = Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")),
+              amount > 0 else { return nil }
+        return NSDecimalNumber(decimal: amount * 100).intValue
+    }
+
+    private var selectedQuantities: [String: Int] {
+        usesBudget ? budgetPlan?.quantities ?? [:] : quantities
+    }
+
+    init(order: SupplierPurchaseOrder, onConfirm: @escaping (SupplierPurchaseOrder) -> Void) {
+        self.order = order
+        self.onConfirm = onConfirm
+        _quantities = State(initialValue: Dictionary(uniqueKeysWithValues: order.lines.map { ($0.id, $0.quantity) }))
+    }
+
+    var body: some View {
+        if let reviewed {
+            SupplierPurchaseReviewSheet(order: reviewed) { onConfirm(reviewed) }
+        } else {
+            NavigationStack {
+                List {
+                    Toggle("Comprar con presupuesto", isOn: $usesBudget)
+                    if usesBudget {
+                        budgetSection
+                    } else {
+                        Section {
+                            HStack {
+                                Button("Comprar la mitad") { Task { await selectHalf() } }
+                                Spacer()
+                                Button("Todas") {
+                                    for line in order.lines { quantities[line.id] = line.quantity }
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                        } footer: {
+                            Text("La mitad se asigna a los pedidos más antiguos primero. Puedes ajustar las tallas antes de confirmar.")
+                        }
+                    }
+                    Section("Prendas") {
+                        ForEach(order.lines) { line in
+                            if usesBudget {
+                                if let units = budgetPlan?.quantities[line.id], units > 0 {
+                                    LabeledContent(line.name, value: "×\(units)")
+                                }
+                            } else {
+                                Stepper(value: Binding(
+                                    get: { quantities[line.id, default: 0] },
+                                    set: { quantities[line.id] = $0 }
+                                ), in: 0...line.quantity) {
+                                    VStack(alignment: .leading) {
+                                        Text(line.name).font(.headline)
+                                        Text("\(quantities[line.id, default: 0]) de \(line.quantity) unidades")
+                                            .font(.subheadline).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Section {
+                        Button("Revisar \(selectedQuantities.values.reduce(0, +)) unidades") {
+                            Task { await review() }
+                        }
+                        .disabled(!selectedQuantities.values.contains(where: { $0 > 0 }))
+                        if let errorText { Text(errorText).foregroundStyle(AppTheme.red) }
+                    }
+                }
+                .disabled(preparing)
+                .navigationTitle("Unidades a comprar")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancelar") { dismiss() }.disabled(preparing)
+                    }
+                }
+            }
+            .interactiveDismissDisabled(preparing)
+        }
+    }
+
+    private var budgetSection: some View {
+        Section {
+            TextField("Presupuesto en €", text: $budgetText)
+                .keyboardType(.decimalPad)
+                .onChange(of: budgetText) {
+                    budgetPlan = nil
+                    errorText = nil
+                }
+            Button("Calcular propuesta") {
+                Task { await calculateBudget() }
+            }
+            .disabled(budgetCents == nil)
+            if let plan = budgetPlan, let cents = budgetCents {
+                LabeledContent("Total estimado", value: euros(plan.total))
+                LabeledContent("Presupuesto restante", value: euros(Double(cents) / 100 - plan.total))
+                if plan.allocations.isEmpty {
+                    Text("No hay prendas pendientes que se puedan comprar con este importe.")
+                } else {
+                    ForEach(Array(plan.allocations.enumerated()), id: \.offset) { _, allocation in
+                        LabeledContent("Pedido \(allocation.orderNumber)", value: "\(allocation.quantity) uds.")
+                    }
+                }
+            }
+        } footer: {
+            Text("Primero los pedidos prioritarios. A igual prioridad, se atienden el plazo más próximo y el pedido más antiguo. Incluye IVA y el transporte si se conoce.")
+        }
+    }
+
+    private func euros(_ value: Double) -> String {
+        value.formatted(.currency(code: "EUR").locale(Locale(identifier: "es_ES")))
+    }
+
+    @MainActor private func calculateBudget() async {
+        guard let cents = budgetCents, !preparing else { return }
+        preparing = true
+        errorText = nil
+        budgetPlan = nil
+        defer { preparing = false }
+        do {
+            guard let client = store.apiClient else { throw APIClientError.invalidURL }
+            budgetPlan = try await client.planPurchaseBudget(id: order.id, cents: cents)
+        } catch {
+            errorText = "No se pudo calcular la propuesta: \(error.localizedDescription)"
+        }
+    }
+
+    @MainActor private func selectHalf() async {
+        guard !preparing else { return }
+        preparing = true
+        errorText = nil
+        defer { preparing = false }
+        do {
+            guard let client = store.apiClient else { throw APIClientError.invalidURL }
+            quantities = try await client.planHalfPurchase(id: order.id).quantities
+            if !quantities.values.contains(where: { $0 > 0 }) {
+                errorText = "No quedan unidades pendientes que se puedan comprar."
+            }
+        } catch {
+            quantities = [:]
+            errorText = "No se pudo calcular la mitad por orden de pedido: \(error.localizedDescription)"
+        }
+    }
+
+    private func showReview(_ draft: SupplierPurchaseOrder) {
+        if usesBudget {
+            guard let cents = budgetCents, let total = draft.costSummary?.total,
+                  (total * 100).rounded() <= Double(cents) else {
+                errorText = "El total ha cambiado. Vuelve a abrir Comprar normal para recalcular el presupuesto."
+                return
+            }
+        }
+        reviewed = draft
+    }
+
+    @MainActor private func review() async {
+        guard !preparing else { return }
+        let quantities = selectedQuantities
+        guard quantities.values.contains(where: { $0 > 0 }) else { return }
+        if order.lines.allSatisfy({ quantities[$0.id] == $0.quantity }) {
+            showReview(order)
+            return
+        }
+        preparing = true
+        errorText = nil
+        defer { preparing = false }
+        do {
+            guard let client = store.apiClient else { throw APIClientError.invalidURL }
+            let response = try await client.preparePartialPurchase(id: order.id, quantities: quantities)
+            guard let partial = response.order else { throw URLError(.badServerResponse) }
+            showReview(partial)
+            await store.loadSupplierPurchaseOrders()
+        } catch {
+            errorText = "No se pudo preparar la compra parcial: \(error.localizedDescription)"
         }
     }
 }

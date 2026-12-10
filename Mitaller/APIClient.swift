@@ -307,6 +307,28 @@ struct APIClient {
         return try await perform(request)
     }
 
+    func planHalfPurchase(id: String) async throws -> SupplierPurchaseBudget {
+        let request = try request(path: "/supplier/purchase-orders/\(Self.pathSegment(id))/half", method: "POST")
+        return try await perform(request)
+    }
+
+    func planPurchaseBudget(id: String, cents: Int) async throws -> SupplierPurchaseBudget {
+        let request = try jsonRequest(
+            path: "/supplier/purchase-orders/\(Self.pathSegment(id))/budget",
+            method: "POST", body: ["budgetCents": cents]
+        )
+        return try await perform(request)
+    }
+
+    func preparePartialPurchase(id: String, quantities: [String: Int]) async throws -> SupplierPurchaseOrderActionResponse {
+        let request = try jsonRequest(
+            path: "/supplier/purchase-orders/\(Self.pathSegment(id))/partial",
+            method: "POST",
+            body: ["quantities": quantities]
+        )
+        return try await perform(request)
+    }
+
     func submitSupplierPurchaseOrder(id: String) async throws -> SupplierPurchaseOrderActionResponse {
         let request = try jsonRequest(path: "/supplier/purchase-orders/\(Self.pathSegment(id))/submit", method: "POST", body: EmptyBody())
         return try await perform(request)
@@ -1786,6 +1808,16 @@ enum SupplierPurchaseMode: String, CaseIterable, Identifiable {
     case safetyStock = "SAFETY_STOCK"
 
     var id: String { rawValue }
+}
+
+struct SupplierPurchaseBudget: Decodable {
+    struct Allocation: Decodable {
+        let orderNumber: String
+        let quantity: Int
+    }
+    let quantities: [String: Int]
+    let total: Double
+    let allocations: [Allocation]
 }
 
 struct SupplierPurchaseOrderActionResponse: Decodable {

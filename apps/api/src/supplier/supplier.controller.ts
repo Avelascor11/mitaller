@@ -72,6 +72,11 @@ export class SupplierController {
     });
   }
 
+  @Post('purchase-orders/:id/half')
+  planHalfPurchase(@Param('id') id: string) {
+    return this.supplierOrders.planHalfPurchase(id);
+  }
+
   @Post('purchase-orders/:id/budget')
   planPurchaseBudget(@Param('id') id: string, @Body() body: { budgetCents: number }) {
     return this.supplierOrders.planNormalPurchaseBudget(id, body?.budgetCents);
