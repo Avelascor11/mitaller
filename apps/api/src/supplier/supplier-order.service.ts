@@ -782,7 +782,7 @@ export class SupplierOrderService {
     if (expectedColor === 'AZUL') return /\broyal(?: blue)?\b/.test(this.normalizedToken(articleColor));
     if (expectedColor === 'SAND') return this.normalizedToken(articleColor).includes('mastic');
     if (expectedColor === 'CHARCOAL') return this.normalizedToken(articleColor).includes('dark grey') || this.normalizedToken(articleColor).includes('dark gray');
-    if (expectedColor === 'TANGERINE') return this.normalizedToken(articleColor).includes('tangerine') || this.normalizedToken(articleColor).includes('orange');
+    if (expectedColor === 'TANGERINE') return this.normalizedToken(articleColor).includes('s orange');
     if (expectedColor === 'ROSA') return this.normalizedToken(articleColor).includes('light pink');
     if (expectedColor === 'MARRON') return this.normalizedToken(articleColor).includes('dark chocolate');
     return this.normalizedColor(articleColor) === expectedColor;
@@ -800,7 +800,7 @@ export class SupplierOrderService {
     if (normalized === 'AZUL') return 'Royal Blue';
     if (normalized === 'SAND') return 'Mastic';
     if (normalized === 'CHARCOAL') return 'Dark Grey';
-    if (normalized === 'TANGERINE') return 'Tangerine';
+    if (normalized === 'TANGERINE') return 'S Orange';
     if (normalized === 'ROSA') return 'Light Pink';
     if (normalized === 'MARRON') return 'Dark Chocolate';
     return null;
@@ -813,6 +813,7 @@ export class SupplierOrderService {
 
   private expectedFalkRossStyles(garmentType: string, color: string) {
     if (garmentType === 'CAMISETA_BOXY') return ['BY163', '108.39'];
+    if (garmentType === 'SUDADERA' && ['ROSA', 'TANGERINE'].includes(this.normalizedColor(color))) return ['18500', '290.09', '29009'];
     if (garmentType === 'SUDADERA') return ['WG002', '208.42', '20842'];
     if (['MARRON', 'ROSA', 'TANGERINE'].includes(this.normalizedColor(color))) return ['5000', '180.09', '18009'];
     return ['TG002', '032.42', '03242'];
@@ -825,7 +826,7 @@ export class SupplierOrderService {
     if (normalized.includes('20842') || normalized.includes('wg002')) return '20842';
     if (normalized.includes('23742') || normalized.includes('wg005')) return '23742';
     if (normalized.includes('24042')) return '24042';
-    if (normalized.includes('29009')) return '29009';
+    if (normalized.includes('29009') || normalized === '18500') return '29009';
     if (normalized.includes('18009') || normalized === '5000') return '18009';
     if (normalized.includes('10209') || normalized === '2000') return '10209';
     return normalized;
@@ -848,6 +849,7 @@ export class SupplierOrderService {
 
   private falkRossModelName(garmentType: string, color: string) {
     if (garmentType === 'CAMISETA_BOXY') return 'Camiseta BOXY 108.39 / BY163';
+    if (garmentType === 'SUDADERA' && ['ROSA', 'TANGERINE'].includes(this.normalizedColor(color))) return 'Sudadera 290.09 / 18500';
     if (garmentType === 'SUDADERA') return 'Sudadera 208.42 / WG002';
     if (['MARRON', 'ROSA', 'TANGERINE'].includes(this.normalizedColor(color))) return 'Camiseta Gildan 180.09 / 5000';
     return 'Camiseta B&C 032.42 / TG002';
