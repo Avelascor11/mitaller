@@ -265,7 +265,7 @@ struct WorkshopOrder: Identifiable, Hashable {
         }
     }
 
-    let id = UUID()
+    var id: String { remoteID ?? number }
     let remoteID: String?
     let number: String
     let customer: String
@@ -747,13 +747,15 @@ final class WorkshopStore {
     var syncError: String?
     var isAPIConnected = false
     var lastSyncText = "Sin sincronizar"
-    var labelCreationOrderID: UUID?
-    var labelScanOrderID: UUID?
+    var labelCreationOrderID: String?
+    var labelScanOrderID: String?
     var isBatchProcessing = false
     var isArchiveRetroRunning = false
     var batchProgressText: String?
     private var didBootstrap = false
     var tasks: [WorkshopTask] = []
+    private var preparationRevision = 0
+    private(set) var preparationInFlight: Set<String> = []
     var orders: [WorkshopOrder] = []
     var stock: [StockRow] = []
     var purchaseNeeds: [PurchaseNeed] = []
@@ -1159,8 +1161,11 @@ final class WorkshopStore {
     }
 
     private func loadSnapshot(from client: APIClient) async throws {
+        let revision = preparationRevision
         let snapshot = try await client.fetchSnapshot()
-        orders = snapshot.orders
+        if revision == preparationRevision {
+            orders = snapshot.orders
+        }
         tasks = snapshot.tasks
         stock = snapshot.stock
         purchaseNeeds = snapshot.purchaseNeeds
@@ -1241,11 +1246,6 @@ final class WorkshopStore {
             $0.priority = .blocked
             $0.blockedReason = reason
         }
-    }
-
-    func markPrepared(_ order: WorkshopOrder) {
-        guard let index = orders.firstIndex(where: { $0.id == order.id }) else { return }
-        orders[index].status = .readyForLabel
     }
 
     func reopenPreparation(_ order: WorkshopOrder) {
@@ -1378,34 +1378,39 @@ final class WorkshopStore {
         }
     }
 
-    func markPreparedRemote(_ order: WorkshopOrder, photo: Data? = nil) async {
-        markPrepared(order)
-        guard let client = apiClient else { return }
-        do {
-            let updated = try await client.markOrderPrepared(id: order.remoteID ?? order.number, photo: photo)
-            if let index = orders.firstIndex(where: { $0.id == order.id }) {
-                orders[index] = updated
-            }
-            await syncFromAPI()
-        } catch {
-            syncError = "No se pudo marcar preparado en API: \(error.localizedDescription)"
-            await syncFromAPI()
+    @discardableResult
+    func markPreparedRemote(_ order: WorkshopOrder, photo: Data? = nil) async -> Bool {
+        await updatePreparation(order) { client in
+            try await client.markOrderPrepared(id: order.id, photo: photo)
         }
     }
 
-    func confirmPickingRemote(_ order: WorkshopOrder) async {
-        guard let index = orders.firstIndex(where: { $0.id == order.id }) else { return }
-        orders[index].status = .inProduction
-        guard let client = apiClient else { return }
+    @discardableResult
+    func confirmPickingRemote(_ order: WorkshopOrder) async -> Bool {
+        await updatePreparation(order) { client in
+            try await client.confirmOrderPicking(id: order.id)
+        }
+    }
+
+    private func updatePreparation(_ order: WorkshopOrder, perform: (APIClient) async throws -> WorkshopOrder) async -> Bool {
+        guard let client = apiClient else {
+            syncError = "URL de API no válida"
+            return false
+        }
+        guard preparationInFlight.insert(order.id).inserted else { return false }
+        defer { preparationInFlight.remove(order.id) }
         do {
-            let updated = try await client.confirmOrderPicking(id: order.remoteID ?? order.number)
-            if let index = orders.firstIndex(where: { $0.id == order.id }) {
+            let updated = try await perform(client)
+            preparationRevision += 1
+            if let index = orders.firstIndex(where: { $0.id == updated.id }) {
                 orders[index] = updated
+            } else {
+                orders.append(updated)
             }
-            await syncFromAPI()
+            return true
         } catch {
-            syncError = "No se pudo confirmar la cogida de stock: \(error.localizedDescription)"
-            await syncFromAPI()
+            syncError = "No se pudo confirmar el cambio del pedido \(order.number): \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -1430,7 +1435,7 @@ final class WorkshopStore {
     }
 
     func confirmPickingBatchRemote(_ batchOrders: [WorkshopOrder]) async {
-        guard let client = apiClient, !batchOrders.isEmpty else { return }
+        guard !isBatchProcessing, !batchOrders.isEmpty else { return }
         isBatchProcessing = true
         syncError = nil
         defer {
@@ -1441,23 +1446,17 @@ final class WorkshopStore {
         var failures: [String] = []
         for (offset, order) in batchOrders.enumerated() {
             batchProgressText = "Cogiendo stock \(offset + 1)/\(batchOrders.count)"
-            do {
-                let updated = try await client.confirmOrderPicking(id: order.remoteID ?? order.number)
-                if let index = orders.firstIndex(where: { $0.id == order.id }) {
-                    orders[index] = updated
-                }
-            } catch {
+            if !(await confirmPickingRemote(order)) {
                 failures.append(order.number)
             }
         }
-        await syncFromAPI()
         if !failures.isEmpty {
             syncError = "No se pudo coger stock en lote para: \(failures.joined(separator: ", "))"
         }
     }
 
     func finishBatchRemote(_ batchOrders: [WorkshopOrder]) async {
-        guard let client = apiClient, !batchOrders.isEmpty else { return }
+        guard !isBatchProcessing, !batchOrders.isEmpty else { return }
         isBatchProcessing = true
         syncError = nil
         defer {
@@ -1468,16 +1467,10 @@ final class WorkshopStore {
         var failures: [String] = []
         for (offset, order) in batchOrders.enumerated() {
             batchProgressText = "Finalizando \(offset + 1)/\(batchOrders.count)"
-            do {
-                let updated = try await client.markOrderPrepared(id: order.remoteID ?? order.number)
-                if let index = orders.firstIndex(where: { $0.id == order.id }) {
-                    orders[index] = updated
-                }
-            } catch {
+            if !(await markPreparedRemote(order)) {
                 failures.append(order.number)
             }
         }
-        await syncFromAPI()
         if !failures.isEmpty {
             syncError = "No se pudo finalizar en lote: \(failures.joined(separator: ", "))"
         }
@@ -2209,7 +2202,7 @@ struct PickingView: View {
     @State private var searchText = ""
     @State private var rafagaActive = false
     @State private var batchMode = false
-    @State private var selectedOrderIDs: Set<UUID> = []
+    @State private var selectedOrderIDs: Set<String> = []
     @State private var showingBatchSheet = false
     @State private var showingArchiveRetroConfirmation = false
 
@@ -2778,7 +2771,7 @@ struct RafagaPickingView: View {
     @Environment(WorkshopStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     let orders: [WorkshopOrder]
-    @State private var preparedIDs: Set<UUID> = []
+    @State private var preparedIDs: Set<String> = []
     @State private var lastScan: String?
     @State private var lastMatch: WorkshopOrder?
     @State private var lastError: String?
@@ -2860,9 +2853,14 @@ struct RafagaPickingView: View {
             lastMatch = match
             lastError = nil
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            preparedIDs.insert(match.id)
             Task {
-                await store.markPreparedRemote(match)
+                if await store.markPreparedRemote(match) {
+                    preparedIDs.insert(match.id)
+                } else {
+                    lastMatch = nil
+                    lastError = store.syncError ?? "No se pudo confirmar el pedido"
+                    lastScan = nil
+                }
                 try? await Task.sleep(for: .milliseconds(900))
                 lastMatch = nil
                 locked = false
@@ -2947,7 +2945,7 @@ struct ShippingView: View {
     @State private var searchText = ""
     @State private var queueSort: ShippingQueueSort = .preparedOldest
     @State private var batchMode = false
-    @State private var selectedOrderIDs: Set<UUID> = []
+    @State private var selectedOrderIDs: Set<String> = []
 
     var allShippingCandidates: [WorkshopOrder] {
         queueSort.sort(store.orders.filter { $0.status == .readyForLabel || $0.status == .labelCreated })
@@ -6642,7 +6640,7 @@ struct OrderPreparationDetailView: View {
     let order: WorkshopOrder
 
     var currentOrder: WorkshopOrder {
-        store.orders.first(where: { $0.remoteID == order.remoteID || $0.number == order.number }) ?? order
+        store.orders.first(where: { $0.id == order.id }) ?? order
     }
 
     var repeatedQuantityItems: [WorkshopOrderItem] {
@@ -6820,7 +6818,7 @@ struct OrderPreparationDetailView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(stockAlreadyPicked ? AppTheme.green : AppTheme.blue)
                     .controlSize(.large)
-                    .disabled(currentOrder.status == .waitingStock)
+                    .disabled(currentOrder.status == .waitingStock || store.preparationInFlight.contains(currentOrder.id))
                 }
             }
             .padding()
@@ -6843,8 +6841,7 @@ struct OrderPreparationDetailView: View {
             Button("Cancelar", role: .cancel) {}
             Button("Finalizar y mandar a Envios") {
                 Task {
-                    await store.markPreparedRemote(currentOrder)
-                    showingPrintPrompt = true
+                    showingPrintPrompt = await store.markPreparedRemote(currentOrder)
                 }
             }
         } message: {

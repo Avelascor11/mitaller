@@ -43,9 +43,10 @@ export class OrdersService {
     await this.refreshPendingPriorities();
     const orders = await this.prisma.order.findMany({
       orderBy: [{ priorityLevel: 'asc' }, { internalDeadlineAt: 'asc' }],
-      include: { items: this.activeOrderItemsInclude(), shipments: true }
+      omit: { packagePhoto: true },
+      include: { items: this.activeOrderItemsInclude(), shipments: { omit: { packagePhoto: true } } }
     });
-    return this.filterByMinimumOrderNumber(orders.map((order) => this.stripBlobs(order)));
+    return this.filterByMinimumOrderNumber(orders);
   }
 
   async findPendingPreparation() {
@@ -57,17 +58,19 @@ export class OrdersService {
         }
       },
       orderBy: [{ priorityLevel: 'asc' }, { internalDeadlineAt: 'asc' }, { orderedAt: 'asc' }],
-      include: { items: this.activeOrderItemsInclude(), shipments: true }
+      omit: { packagePhoto: true },
+      include: { items: this.activeOrderItemsInclude(), shipments: { omit: { packagePhoto: true } } }
     });
-    return this.filterByMinimumOrderNumber(orders.map((order) => this.stripBlobs(order)));
+    return this.filterByMinimumOrderNumber(orders);
   }
 
   async findOne(id: string) {
     const order = await this.prisma.order.findFirstOrThrow({
       where: { OR: [{ id }, { orderNumber: id }, { shopifyOrderId: id }] },
-      include: { items: this.activeOrderItemsInclude(), productionTasks: true, shipments: true }
+      omit: { packagePhoto: true },
+      include: { items: this.activeOrderItemsInclude(), productionTasks: true, shipments: { omit: { packagePhoto: true } } }
     });
-    return this.stripBlobs(order);
+    return order;
   }
 
   async archiveRetroPreorderOrders() {
@@ -218,18 +221,11 @@ export class OrdersService {
     }));
   }
 
-  private stripBlobs<T extends { packagePhoto?: unknown; shipments?: Array<{ packagePhoto?: unknown }> }>(order: T): T {
-    if ('packagePhoto' in order) (order as { packagePhoto?: unknown }).packagePhoto = undefined;
-    if (Array.isArray(order.shipments)) {
-      for (const shipment of order.shipments) {
-        if (shipment && 'packagePhoto' in shipment) (shipment as { packagePhoto?: unknown }).packagePhoto = undefined;
-      }
-    }
-    return order;
-  }
-
   async markPrepared(id: string, photoBase64?: string) {
-    const existing = await this.findOne(id);
+    const existing = await this.prisma.order.findFirstOrThrow({
+      where: { OR: [{ id }, { orderNumber: id }, { shopifyOrderId: id }] },
+      select: { id: true, orderNumber: true }
+    });
     const photoBytes = this.decodePhoto(photoBase64);
     const photoData = photoBytes
       ? { packagePhoto: Uint8Array.from(photoBytes), packagePhotoAt: new Date() }
@@ -241,7 +237,8 @@ export class OrdersService {
         preparedAt: new Date(),
         ...photoData
       },
-      include: { items: this.activeOrderItemsInclude(), shipments: true }
+      omit: { packagePhoto: true },
+      include: { items: this.activeOrderItemsInclude(), shipments: { omit: { packagePhoto: true } } }
     });
     await this.prisma.productionTask.updateMany({
       where: {
@@ -261,7 +258,10 @@ export class OrdersService {
   }
 
   async confirmPicking(id: string) {
-    const existing = await this.findOne(id);
+    const existing = await this.prisma.order.findFirstOrThrow({
+      where: { OR: [{ id }, { orderNumber: id }, { shopifyOrderId: id }] },
+      select: { id: true, orderNumber: true }
+    });
     const alreadyPicked = await this.hasActivePreparationStockDeduction(existing.id);
     if (!alreadyPicked) {
       await this.decrementStockForPreparation(existing.id, 'ORDER_STOCK_PICKED');
@@ -276,7 +276,8 @@ export class OrdersService {
     return this.prisma.order.update({
       where: { id: existing.id },
       data: { operationalStatus: 'IN_PRODUCTION' },
-      include: { items: this.activeOrderItemsInclude(), shipments: true }
+      omit: { packagePhoto: true },
+      include: { items: this.activeOrderItemsInclude(), shipments: { omit: { packagePhoto: true } } }
     });
   }
 
