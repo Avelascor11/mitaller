@@ -54,22 +54,19 @@ export class SendcloudAdapter {
     const address = this.normalizeAddress(order.shippingAddressJson);
     const addressLine = this.splitAddressLine(address.address1);
     const fromAddress = await this.resolveFromAddress();
-    const incoming = await this.findIncomingShippingDetails(order.orderNumber);
-    const isInpost = this.isInpost(order.shippingMethod) ||
-      this.isInpost(incoming?.shipping_details?.delivery_indicator) ||
+    const method = this.normalizeText(order.shippingMethod ?? '');
+    const standardDelivery = /\b(estandar|standard)\b/.test(method) &&
+      !/inpost|locker|recogida|pickup|service.point/.test(method);
+    const incoming = standardDelivery ? undefined : await this.findIncomingShippingDetails(order.orderNumber);
+    const isInpost = this.isInpost(method) || this.isInpost(incoming?.shipping_details?.delivery_indicator) ||
       this.isInpost(incoming?.shipping_details?.ship_with?.properties?.shipping_option_code);
     const point = isInpost ? this.inpostServicePoint(incoming) : undefined;
     if (isInpost && !point) {
-      throw new BadRequestException('Este pedido es InPost y aún no tiene un punto de recogida confirmado en Sendcloud. Sincroniza el pedido con Sendcloud y vuelve a intentarlo. No se creará una etiqueta de Correos.');
+      throw new BadRequestException('Este pedido es InPost y aún no tiene un punto de recogida confirmado en Sendcloud.');
     }
-    const shippingOptionCode = await this.resolveShippingOptionCode(order, address, fromAddress, isInpost, point && 'id' in point ? point.id : undefined);
-    // Ship imported Shopify orders through Sendcloud's order workflow so the
-    // carrier receives the original integration's order information.
-    const integrationId = incoming?.order_details?.integration?.id;
-    if (!isInpost && !this.isPremiumShipping(order.shippingMethod) &&
-      shippingOptionCode.startsWith('correos:') && integrationId && incoming?.order_id) {
-      return this.createImportedStandardLabel(integrationId, incoming.order_id, shippingOptionCode);
-    }
+    const shippingOptionCode = point
+      ? await this.resolveInpostOption(address, fromAddress, 'id' in point ? point.id : undefined)
+      : await this.resolveShippingOptionCode(order, address, fromAddress);
     const parcelItems = this.parcelItemsFor(order);
     const parcelWeight = this.parcelWeightFor(parcelItems);
     const customsInformation = this.customsInformationFor(order, address);
@@ -161,46 +158,6 @@ export class SendcloudAdapter {
       cost: price?.value,
       costCurrency: price?.currency,
       raw: data
-    };
-  }
-
-  private async createImportedStandardLabel(integrationId: number, orderId: string, shippingOptionCode: string) {
-    const response = await this.requestV3<{
-      data?: Array<{
-        parcel_id?: number | string;
-        shipment_id?: string;
-        tracking_number?: string;
-        tracking_url?: string;
-        documents?: Array<{ type?: string; link?: string }>;
-        label?: { file?: string };
-        errors?: Array<{ detail?: string }>;
-      }>;
-    }>('/orders/create-label-sync', {
-      method: 'POST',
-      body: JSON.stringify({
-        integration_id: integrationId,
-        label_details: { mime_type: 'application/pdf', dpi: this.labelDpi() },
-        ship_with: { type: 'shipping_option_code', properties: { shipping_option_code: shippingOptionCode } },
-        order: { order_id: orderId, apply_shipping_rules: false }
-      })
-    });
-    const result = response.data?.[0];
-    if (!result?.parcel_id || result.errors?.length) {
-      throw new BadGatewayException(`Sendcloud no pudo generar la etiqueta del pedido. ${result?.errors?.[0]?.detail ?? 'Revisa el estado del envío en Sendcloud antes de repetir.'}`);
-    }
-    const labelUrl = this.extractLabelUrl(result.documents) ??
-      (result.label?.file ? `${this.apiV3BaseURL}/parcels/${result.parcel_id}/documents/label` : undefined);
-    return {
-      mode: 'real',
-      shipmentId: result.shipment_id ?? '',
-      parcelId: String(result.parcel_id),
-      trackingNumber: result.tracking_number,
-      trackingUrl: result.tracking_url,
-      carrier: 'Correos',
-      labelUrl,
-      cost: undefined,
-      costCurrency: undefined,
-      raw: result
     };
   }
 
@@ -694,20 +651,37 @@ export class SendcloudAdapter {
     return undefined;
   }
 
-  private async resolveShippingOptionCode(
-    order: SendcloudOrderInput, toAddress: NormalizedAddress, fromAddress: SendcloudAddressPayload,
-    isInpost = false, servicePointId?: string
-  ) {
-    const explicit = isInpost
-      ? this.config.get<string>('SENDCLOUD_INPOST_SHIPPING_OPTION_CODE')?.trim()
-      : this.explicitShippingOptionCodeFor(order.shippingMethod);
-    if (explicit) {
-      if (isInpost && !this.isInpost(explicit)) {
-        throw new BadRequestException('La opción InPost configurada en Sendcloud no corresponde a InPost.');
-      }
-      return explicit;
+  private async resolveInpostOption(toAddress: NormalizedAddress, fromAddress: SendcloudAddressPayload, servicePointId?: string) {
+    const configured = this.config.get<string>('SENDCLOUD_INPOST_SHIPPING_OPTION_CODE')?.trim();
+    if (configured) {
+      if (!this.isInpost(configured)) throw new BadRequestException('La opción configurada no corresponde a InPost.');
+      return configured;
     }
+    const response = await this.requestV3<SendcloudShippingOptionsResponse>('/shipping-options', {
+      method: 'POST',
+      body: JSON.stringify({
+        from_country_code: fromAddress.country_code, from_postal_code: fromAddress.postal_code,
+        to_country_code: toAddress.country, to_postal_code: toAddress.zip,
+        carrier_code: 'inpost_es', calculate_quotes: true,
+        ...(servicePointId ? { to_service_point_id: servicePointId } : {}),
+        parcels: [{ dimensions: this.defaultDimensions(), weight: {
+          value: String(this.config.get('SENDCLOUD_DEFAULT_WEIGHT_KG') ?? '0.3'), unit: 'kg'
+        } }]
+      })
+    });
+    const option = response.data?.find(opt => this.isInpost(opt.carrier?.code) &&
+      this.shippingOptionCodeFrom(opt)?.includes('service_point'));
+    const code = this.shippingOptionCodeFrom(option);
+    if (!code) throw new BadRequestException('Sendcloud no devuelve un servicio InPost para el punto de recogida.');
+    return code;
+  }
 
+  private async resolveShippingOptionCode(order: SendcloudOrderInput, toAddress: NormalizedAddress, fromAddress: SendcloudAddressPayload) {
+    const explicit = this.explicitShippingOptionCodeFor(order.shippingMethod);
+    if (explicit) return explicit;
+
+    const dimensions = this.defaultDimensions();
+    const weightKg = String(this.config.get('SENDCLOUD_DEFAULT_WEIGHT_KG') ?? '0.3');
     const response = await this.requestV3<SendcloudShippingOptionsResponse>('/shipping-options', {
       method: 'POST',
       body: JSON.stringify({
@@ -715,21 +689,30 @@ export class SendcloudAdapter {
         from_postal_code: fromAddress.postal_code,
         to_country_code: toAddress.country,
         to_postal_code: toAddress.zip,
-        carrier_code: isInpost ? 'inpost_es' : 'correos',
-        ...(servicePointId ? { to_service_point_id: servicePointId } : {}),
+        carrier_code: 'correos',
         calculate_quotes: true,
-        parcels: [{ dimensions: this.defaultDimensions(), weight: {
-          value: String(this.config.get('SENDCLOUD_DEFAULT_WEIGHT_KG') ?? '0.3'), unit: 'kg'
-        } }]
+        parcels: [
+          {
+            dimensions,
+            weight: { value: weightKg, unit: 'kg' }
+          }
+        ]
       })
     });
 
     const options = response.data ?? [];
-    const preferred = this.pickShippingOption(options, order.shippingMethod, isInpost);
+    const preferred = this.pickShippingOption(options, order.shippingMethod);
     const code = this.shippingOptionCodeFrom(preferred);
     if (code) return code;
+
+    const names = options
+      .slice(0, 8)
+      .map((option) => this.shippingOptionText(option))
+      .filter(Boolean)
+      .join(' | ');
     throw new BadRequestException(
-      `Sendcloud no devolvió una opción ${isInpost ? 'InPost' : 'Correos'} válida para ${toAddress.country} ${toAddress.zip}. Revisa el servicio y el punto de recogida en Sendcloud.`
+      `Sendcloud v3 no devolvio una opcion Correos valida para ${toAddress.country} ${toAddress.zip}. ` +
+      `Configura SENDCLOUD_STANDARD_SHIPPING_OPTION_CODE y SENDCLOUD_PREMIUM_SHIPPING_OPTION_CODE, o revisa metodos activos. Opciones: ${names || 'ninguna'}`
     );
   }
 
@@ -741,18 +724,17 @@ export class SendcloudAdapter {
     return specific || this.config.get<string>('SENDCLOUD_SHIPPING_OPTION_CODE')?.trim();
   }
 
-  private pickShippingOption(options: SendcloudShippingOption[], shippingMethod?: string | null, isInpost = false) {
-    const preferredWords = this.isPremiumShipping(shippingMethod) ? ['premium', 'express', '24'] : ['estandar', 'standard', '48', '72'];
+  private pickShippingOption(options: SendcloudShippingOption[], shippingMethod?: string | null) {
+    const premium = this.isPremiumShipping(shippingMethod);
+    const preferredWords = premium ? ['premium', 'express', '24'] : ['estandar', 'standard', '48', '72'];
     const usable = options.filter((option) => {
       const text = this.normalizeText(this.shippingOptionText(option));
-      const carrier = this.normalizeText(option.carrier?.code ?? option.carrier?.name ?? '');
-      if (isInpost) return carrier.includes('inpost') && text.includes('service_point') && !text.includes('home');
-      return (carrier.includes('correos') || (!carrier && text.includes('correos'))) &&
-        !text.includes('pudo') && !text.includes('service point') && !text.includes('letter');
+      return text.includes('correos') && !text.includes('pudo') && !text.includes('service point') && !text.includes('letter');
     });
-    return usable.find((option) => preferredWords.some((word) =>
-      this.normalizeText(this.shippingOptionText(option)).includes(word)
-    )) ?? usable[0];
+    return usable.find((option) => {
+      const text = this.normalizeText(this.shippingOptionText(option));
+      return preferredWords.some((word) => text.includes(word));
+    }) ?? usable[0];
   }
 
   private shippingOptionCodeFrom(option?: SendcloudShippingOption) {
