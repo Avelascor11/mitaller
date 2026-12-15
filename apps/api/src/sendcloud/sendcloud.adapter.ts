@@ -63,6 +63,13 @@ export class SendcloudAdapter {
       throw new BadRequestException('Este pedido es InPost y aún no tiene un punto de recogida confirmado en Sendcloud. Sincroniza el pedido con Sendcloud y vuelve a intentarlo. No se creará una etiqueta de Correos.');
     }
     const shippingOptionCode = await this.resolveShippingOptionCode(order, address, fromAddress, isInpost, point && 'id' in point ? point.id : undefined);
+    // Ship imported Shopify orders through Sendcloud's order workflow so the
+    // carrier receives the original integration's order information.
+    const integrationId = incoming?.order_details?.integration?.id;
+    if (!isInpost && !this.isPremiumShipping(order.shippingMethod) &&
+      shippingOptionCode.startsWith('correos:') && integrationId && incoming?.order_id) {
+      return this.createImportedStandardLabel(integrationId, incoming.order_id, shippingOptionCode);
+    }
     const parcelItems = this.parcelItemsFor(order);
     const parcelWeight = this.parcelWeightFor(parcelItems);
     const customsInformation = this.customsInformationFor(order, address);
@@ -148,11 +155,52 @@ export class SendcloudAdapter {
       shipmentId: String(data.id ?? ''),
       parcelId: String(parcel?.id ?? data.id ?? ''),
       trackingNumber: parcel?.tracking_number,
+      trackingUrl: parcel?.tracking_url,
       carrier: data.carrier?.name ?? data.carrier?.code,
       labelUrl,
       cost: price?.value,
       costCurrency: price?.currency,
       raw: data
+    };
+  }
+
+  private async createImportedStandardLabel(integrationId: number, orderId: string, shippingOptionCode: string) {
+    const response = await this.requestV3<{
+      data?: Array<{
+        parcel_id?: number | string;
+        shipment_id?: string;
+        tracking_number?: string;
+        tracking_url?: string;
+        documents?: Array<{ type?: string; link?: string }>;
+        label?: { file?: string };
+        errors?: Array<{ detail?: string }>;
+      }>;
+    }>('/orders/create-label-sync', {
+      method: 'POST',
+      body: JSON.stringify({
+        integration_id: integrationId,
+        label_details: { mime_type: 'application/pdf', dpi: this.labelDpi() },
+        ship_with: { type: 'shipping_option_code', properties: { shipping_option_code: shippingOptionCode } },
+        order: { order_id: orderId, apply_shipping_rules: false }
+      })
+    });
+    const result = response.data?.[0];
+    if (!result?.parcel_id || result.errors?.length) {
+      throw new BadGatewayException(`Sendcloud no pudo generar la etiqueta del pedido. ${result?.errors?.[0]?.detail ?? 'Revisa el estado del envío en Sendcloud antes de repetir.'}`);
+    }
+    const labelUrl = this.extractLabelUrl(result.documents) ??
+      (result.label?.file ? `${this.apiV3BaseURL}/parcels/${result.parcel_id}/documents/label` : undefined);
+    return {
+      mode: 'real',
+      shipmentId: result.shipment_id ?? '',
+      parcelId: String(result.parcel_id),
+      trackingNumber: result.tracking_number,
+      trackingUrl: result.tracking_url,
+      carrier: 'Correos',
+      labelUrl,
+      cost: undefined,
+      costCurrency: undefined,
+      raw: result
     };
   }
 
@@ -939,6 +987,7 @@ interface SendcloudOrdersResponse {
 
 interface SendcloudIncomingOrder {
   id?: string;
+  order_details?: { integration?: { id?: number } };
   order_id?: string;
   order_number?: string;
   customer_details?: {
@@ -993,6 +1042,7 @@ interface SendcloudShipmentV3Data {
 }
 
 interface SendcloudShipmentV3Parcel {
+  tracking_url?: string;
   status?: { code?: string; message?: string };
   errors?: Array<{ detail?: string; code?: string }>;
   id?: number | string;
