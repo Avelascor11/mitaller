@@ -109,6 +109,19 @@ export class ShipmentsService {
     }));
   }
 
+  async releasePrint(id: string, token?: string) {
+    this.assertPrintAgentToken(token);
+    const printed = await this.prisma.activityLog.findFirst({
+      where: { entityType: 'Shipment', entityId: id, action: 'LABEL_PRINTED' }
+    });
+    if (printed) return { ok: false };
+    const result = await this.prisma.shipment.updateMany({
+      where: { id, status: 'PRINTED', labelUrl: { not: null } },
+      data: { status: 'LABEL_CREATED' }
+    });
+    return { ok: result.count > 0 };
+  }
+
   async markPrinted(id: string, token?: string, result?: unknown) {
     this.assertPrintAgentToken(token);
     const shipment = await this.prisma.shipment.update({
@@ -153,6 +166,31 @@ export class ShipmentsService {
     this.labelInFlight.add(order.id);
 
     try {
+      // Older versions could save an unsuccessful announcement as LABEL_CREATED.
+      // Check the existing parcel before requesting another billable label.
+      const unfinished = order.shipments.find((s) => s.provider === 'SENDCLOUD' &&
+        ['LABEL_CREATED', 'PARCEL_CREATED', 'PENDING'].includes(s.status) && !s.labelUrl);
+      if (unfinished) {
+        if (!unfinished.sendcloudParcelId) {
+          throw new BadRequestException('El envío anterior no tiene referencia de Sendcloud. Revisa el envío antes de generar otra etiqueta.');
+        }
+        const remote = await this.sendcloud.createLabel(unfinished.sendcloudParcelId);
+        if (remote.labelUrl) {
+          const recovered = await this.prisma.shipment.update({
+            where: { id: unfinished.id },
+            data: { labelUrl: remote.labelUrl, status: 'LABEL_CREATED' }
+          });
+          await this.prisma.order.update({ where: { id: order.id }, data: { operationalStatus: 'LABEL_CREATED' } });
+          await this.activity.log({ entityType: 'Shipment', entityId: recovered.id, action: 'LABEL_CREATED',
+            message: `Etiqueta recuperada para ${order.orderNumber}` });
+          return { ...recovered, printResult: await this.labelPrinter.printLabel(remote.labelUrl, order.orderNumber) };
+        }
+        if (Number(remote.statusId) !== 1002 && !/announcement failed/i.test(remote.statusMessage ?? '')) {
+          throw new BadRequestException('Sendcloud todavía no tiene el PDF del envío anterior. Espera un momento y vuelve a intentarlo para evitar duplicados.');
+        }
+        await this.prisma.shipment.update({ where: { id: unfinished.id }, data: { status: 'ERROR' } });
+      }
+
       // Re-check inside the lock — another request may have just finished.
       const justCreated = await this.prisma.shipment.findFirst({
         where: { orderId: order.id, provider: 'SENDCLOUD', status: { in: ['LABEL_CREATED', 'PRINTED'] }, labelUrl: { not: null } },
@@ -171,9 +209,12 @@ export class ShipmentsService {
           labelUrl: label.labelUrl,
           cost: label.cost ?? null,
           costCurrency: label.costCurrency ?? null,
-          status: 'LABEL_CREATED'
+          status: label.labelUrl ? 'LABEL_CREATED' : 'PARCEL_CREATED'
         }
       });
+      if (!label.labelUrl) {
+        throw new BadRequestException('Sendcloud ha creado el envío y el PDF aún no está disponible. Vuelve a pulsar Crear etiqueta para recuperar el mismo envío.');
+      }
       await this.prisma.order.update({ where: { id: order.id }, data: { operationalStatus: 'LABEL_CREATED' } });
       const printResult = await this.labelPrinter.printLabel(label.labelUrl, order.orderNumber);
       await this.activity.log({
@@ -184,7 +225,7 @@ export class ShipmentsService {
         metadataJson: { label, printResult }
       });
       // If server printed directly, mark printed so print agent doesn't re-print
-      if (printResult && !(printResult as any).skipped) {
+      if (printResult && !(printResult as any).skipped && !(printResult as any).error) {
         await this.activity.log({
           entityType: 'Shipment',
           entityId: shipment.id,
@@ -387,7 +428,20 @@ export class ShipmentsService {
   async requestReprint(id: string) {
     const shipment = await this.prisma.shipment.findUnique({ where: { id }, include: { order: true } });
     if (!shipment) throw new NotFoundException('Envío no encontrado');
-    if (!shipment.labelUrl) throw new BadRequestException('El envío no tiene etiqueta para reimprimir.');
+    if (!shipment.labelUrl) {
+      if (shipment.provider === 'SENDCLOUD' && shipment.sendcloudParcelId) {
+        const remote = await this.sendcloud.createLabel(shipment.sendcloudParcelId);
+        if (remote.labelUrl) {
+          await this.prisma.shipment.update({ where: { id }, data: { labelUrl: remote.labelUrl } });
+          shipment.labelUrl = remote.labelUrl;
+        } else if (Number(remote.statusId) === 1002 || /announcement failed/i.test(remote.statusMessage ?? '')) {
+          await this.prisma.shipment.update({ where: { id }, data: { status: 'ERROR' } });
+          await this.prisma.order.update({ where: { id: shipment.orderId }, data: { operationalStatus: 'READY_FOR_LABEL' } });
+          throw new BadRequestException('Sendcloud rechazó la etiqueta anterior. El pedido está listo para generar una nueva.');
+        }
+      }
+      if (!shipment.labelUrl) throw new BadRequestException('El PDF todavía no está disponible en Sendcloud.');
+    }
     const deleted = await this.prisma.activityLog.deleteMany({
       where: { entityType: 'Shipment', entityId: id, action: 'LABEL_PRINTED' }
     });

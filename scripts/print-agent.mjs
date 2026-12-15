@@ -34,7 +34,23 @@ function headers(extra = {}) {
   };
 }
 
+let lastPrinterWarning = 0;
+async function labelPrinterAvailable() {
+  if (process.platform !== 'darwin' || DRY_RUN) return true;
+  try {
+    await execFileAsync('lpstat', ['-p', PRINTER_NAME]);
+    return true;
+  } catch {
+    if (Date.now() - lastPrinterWarning > 60000) {
+      console.error(`Impresora ${PRINTER_NAME} no instalada en este Mac. Se conserva la cola para otro equipo.`);
+      lastPrinterWarning = Date.now();
+    }
+    return false;
+  }
+}
+
 async function getPrintQueue() {
+  if (!(await labelPrinterAvailable())) return [];
   const response = await fetch(`${API_BASE_URL}/shipments/print-queue`, { headers: headers() });
   if (!response.ok) throw new Error(`print-queue HTTP ${response.status}: ${await response.text()}`);
   return response.json();
@@ -839,7 +855,15 @@ async function beep() {
 
 async function processShipment(shipment) {
   console.log(`Printing ${shipment.orderNumber} (${shipment.id})`);
-  const file = await downloadLabel(shipment.labelUrl, shipment.orderNumber);
+  let file;
+  try {
+    file = await downloadLabel(shipment.labelUrl, shipment.orderNumber);
+  } catch (error) {
+    await fetch(`${API_BASE_URL}/shipments/${shipment.id}/release-print`, {
+      method: 'POST', headers: headers()
+    }).catch(() => {});
+    throw error;
+  }
   const printResult = await printFile(file, shipment.orderNumber);
   let packingLetterResult = { skipped: true, reason: 'not attempted' };
   try {

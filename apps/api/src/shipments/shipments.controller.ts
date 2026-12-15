@@ -69,6 +69,11 @@ export class ShipmentsController {
     return this.shipments.findPrintQueue(token);
   }
 
+  @Post(':id/release-print')
+  releasePrint(@Param('id') id: string, @Headers('x-print-agent-token') token?: string) {
+    return this.shipments.releasePrint(id, token);
+  }
+
   @Post(':id/mark-printed')
   markPrinted(@Param('id') id: string, @Headers('x-print-agent-token') token?: string, @Body() body?: { result?: unknown }) {
     return this.shipments.markPrinted(id, token, body?.result);

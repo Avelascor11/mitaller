@@ -128,9 +128,20 @@ export class SendcloudAdapter {
       throw error;
     });
     const data = response.data ?? response;
-    this.assertNotUnstampedLetter(data);
     const parcel = data.parcels?.[0];
-    const labelUrl = this.extractLabelUrl(data);
+    const failure = data.errors?.[0] ?? parcel?.errors?.[0];
+    const status = parcel?.status?.code ?? '';
+    if (failure || /FAILED|ERROR|CANCELLED|CANCELED/i.test(status)) {
+      throw new BadGatewayException(
+        `Sendcloud no pudo anunciar el envío${parcel?.id ? ` (envío ${parcel.id})` : ''}. ` +
+        (failure?.detail ?? parcel?.status?.message ?? status ?? 'Sin detalle del transportista')
+      );
+    }
+    this.assertNotUnstampedLetter(data);
+    let labelUrl = this.extractLabelUrl(data);
+    if (!labelUrl && parcel?.id && /READY_TO_SEND/i.test(status)) {
+      labelUrl = `${this.apiV3BaseURL}/parcels/${parcel.id}/documents/label`;
+    }
     const price = this.extractPrice(data, parcel);
     return {
       mode: 'real',
@@ -177,6 +188,8 @@ export class SendcloudAdapter {
       parcelId,
       trackingNumber: response.parcel.tracking_number,
       carrier: response.parcel.carrier?.name,
+      statusId: response.parcel.status?.id,
+      statusMessage: response.parcel.status?.message,
       labelUrl: response.parcel.label?.label_printer
         ?? response.parcel.label?.normal_printer
         ?? response.parcel.label?.label
@@ -961,6 +974,7 @@ export interface SendcloudIncomingOrderCustomerData {
 }
 
 interface SendcloudShipmentV3Response {
+  errors?: Array<{ detail?: string; code?: string }>;
   data?: SendcloudShipmentV3Data;
   id?: string;
   carrier?: { code?: string; name?: string };
@@ -968,6 +982,7 @@ interface SendcloudShipmentV3Response {
 }
 
 interface SendcloudShipmentV3Data {
+  errors?: Array<{ detail?: string; code?: string }>;
   id?: string;
   carrier?: { code?: string; name?: string };
   ship_with?: unknown;
@@ -978,6 +993,8 @@ interface SendcloudShipmentV3Data {
 }
 
 interface SendcloudShipmentV3Parcel {
+  status?: { code?: string; message?: string };
+  errors?: Array<{ detail?: string; code?: string }>;
   id?: number | string;
   tracking_number?: string;
   shipping_option_code?: string;
